@@ -53,6 +53,8 @@ function mhtInsertDiag(text) {
 
 /* MHT patch MhtDecorVideosOption: the option "Save decorative videos" (dist/settings.js) switches the search / download / embedding of decorative videos */
 
+/* MHT patch MhtCarouselPrecise: strict proof of carousels that replace one picture in place, no arrow from a button with a label of its own, lighter states */
+
 chrome.action.onClicked.addListener(function (tab) {
     saveTab(tab);
 });
@@ -7900,7 +7902,11 @@ const MHT_CAROUSEL_AUTO = true;                // copy the autoplay of a carouse
 const MHT_CAROUSEL_AUTO_FIRST_MS = 6500;       // how long to wait for the first turn
 const MHT_CAROUSEL_AUTO_NEXT_MS = 9000;        // how long to wait for the next turn
 const MHT_CAROUSEL_AUTO_MAX_MS = 18000;        // the whole watching of one carousel at most
-const MHT_CAROUSEL_AUTO_HOVER_PAUSE = true;    // the saved autoplay stands still while the mouse is over the carousel
+const MHT_CAROUSEL_AUTO_HOVER_PAUSE = true;
+// (patch MhtCarouselPrecise) carousels that replace one picture in place (cards of posts with several pictures)
+const MHT_CAROUSEL_SWAP = true;
+const MHT_CAROUSEL_SWAP_MAX = 30;       // how many of them at most
+const MHT_CAROUSEL_SWAP_STATES = 12;    // how many pictures of one such carousel at most    // the saved autoplay stands still while the mouse is over the carousel
 // Runs inside the page (isolated world): finds the carousels and keeps a copy of every state
 async function mhtCarouselCollectInPage(opts) {
     const W = window;
@@ -8193,6 +8199,37 @@ async function mhtCarouselCollectInPage(opts) {
         const cy = r.top + r.height / 2;
         return cx >= wr.left - 40 && cx <= wr.right + 40 && cy >= wr.top - 10 && cy <= wr.bottom + 10;
     };
+    // ---------- (patch MhtCarouselPrecise) a carousel that shows ONE picture and replaces it in place ----------
+    // The card of a post with several pictures: two round arrows on a picture, no row of slides. There is no row to prove the
+    // carousel with, so the proof is made from the arrows and from what they stand on, and it is strict:
+    // both arrows are there, both are only a picture (an icon, no text), alike (size, one line), on the opposite sides of one block
+    // of the size of a card, which shows one big picture; previous is on the left half, next on the right half, both in the middle
+    // band of the block. Nothing else is pressed (and the first press is still a test: the block must change).
+    let swapCount = 0;
+    const proveSwap = function (c) {
+        if (!opts.swap || !c.prev || !c.next || swapCount >= (opts.swapMax || 30)) return null;
+        const iconOnly = function (t) { return !(t.textContent || '').trim() && !!t.querySelector('svg,img'); };
+        if (!iconOnly(c.prev) || !iconOnly(c.next)) return null;
+        const rp = rectOf(c.prev), rn = rectOf(c.next);
+        if (rp.width < 14 || rp.width > 90 || Math.abs(rp.width - rn.width) > 6 || Math.abs(rp.height - rn.height) > 6) return null;
+        const cyp = rp.top + rp.height / 2, cyn = rn.top + rn.height / 2;
+        if (Math.abs(cyp - cyn) > 8 || rp.left >= rn.left) return null;
+        for (let p = c.prev.parentElement, k = 0; p && !rootLike(p) && k < 6; p = p.parentElement, k++) {
+            if (!p.contains(c.next)) continue;
+            const b = rectOf(p);
+            if (b.width < 120 || b.height < 120) continue;
+            if (b.width > 1000 || b.height > 1000 || p.getElementsByTagName('*').length > 600) return null;
+            const pics = mediaIn(p).filter(function (m) { const q = rectOf(m); return q.width >= 0.5 * b.width && q.height >= 0.4 * b.height; });
+            if (!pics.length) continue;
+            const mid = b.left + b.width / 2;
+            if (rp.left + rp.width / 2 >= mid || rn.left + rn.width / 2 <= mid) return null;
+            if (cyp < b.top + 0.2 * b.height || cyp > b.bottom - 0.2 * b.height) return null;
+            if (rp.left < b.left - 4 || rn.right > b.right + 4) return null;
+            swapCount++;
+            return { S: p, W: null, G: [], horizontal: true, swap: true, box: b, loose: true };
+        }
+        return null;
+    };
     const proveCluster = function (c) {
         const strips = findStrips(c.scope);
         const loose = !!(c.prev && c.next);
@@ -8263,6 +8300,10 @@ async function mhtCarouselCollectInPage(opts) {
         const arrowTarget = function (el) {
         const t = el.closest('button,[role="button"],a,label') || el;
         if (!clickable(t) || !safe(t) || !shown(t) || !strictArrow(t)) return null;
+        const own = labelOf(t);
+        // (patch MhtCarouselPrecise) a button that carries a label of its own which says nothing about a direction (Remix, Download,
+        // More options ...) is not an arrow, whatever icon it holds. Only the known libraries are believed.
+        if (own.trim() && !NEXT_LABEL.test(own) && !PREV_LABEL.test(own) && !/(^|[^a-z])(left|right)(?![a-z])/i.test(own) && !ARROW_TOKEN.test(split(cls(t)))) return null;
         const r = rectOf(t);
         if (r.width < 6 || r.height < 6 || r.width > 220 || r.height > 900 || (r.height > 220 && r.width > 130)) return null;
         return t;
@@ -8270,7 +8311,7 @@ async function mhtCarouselCollectInPage(opts) {
     // ---------- 1) arrows ----------
     const clusters = [];
     arr(document.querySelectorAll(CTL_QUERY)).slice(0, 30000).forEach(function (el) {
-        if (clusters.length >= 40 || !el.getClientRects().length) return;
+        if (clusters.length >= 60 || !el.getClientRects().length) return;
         const d = dirOf(el);
         if (!d) return;
         const t = arrowTarget(el);
@@ -8288,7 +8329,7 @@ async function mhtCarouselCollectInPage(opts) {
     });
     for (let ci = clusters.length - 1; ci >= 0; ci--) {
         const c0 = clusters[ci];
-        const st = proveCluster(c0);
+        const st = proveCluster(c0) || proveSwap(c0);
         if (!st) {
             if (rep.rejected.length < 20) rep.rejected.push('arrows without a carousel: ' + labelOf(c0.next || c0.prev).slice(0, 30));
             clusters.splice(ci, 1);
@@ -8297,7 +8338,7 @@ async function mhtCarouselCollectInPage(opts) {
         c0.proof = st;
         provenRoots.push(c0.scope);
     }
-    rep.arrows = clusters.length;
+    rep.arrows = clusters.length; rep.swap = swapCount;
     // ---------- 2) groups of dots / titles / thumbnails ----------
     const ACTIVE = /(^|[-_ ])(active|selected|current|checked)($|[-_ ])/i;
     const marked = function (u, t) {
@@ -8727,6 +8768,25 @@ async function mhtCarouselCollectInPage(opts) {
             strip(n);
         });
         later.forEach(function (f) { f(); });
+        // (patch MhtCarouselPrecise) a layer keeps only what can be seen: a big part that lies completely outside of the block is emptied
+        // (its size stays). A strip of 20 slides was copied 20 times (45 000 elements): the saved page scrolled badly there.
+        const vb = rectOf(v);
+        const gone = new Set();
+        for (let i = 1; i < from.length; i++) {
+            const o = from[i], n = to[i];
+            if (!n.parentNode || o.children.length < 1) continue;
+            let inside = false;
+            for (let a = n.parentNode; a; a = a.parentNode) if (gone.has(a)) { inside = true; break; }
+            if (inside) continue;
+            const r = rectOf(o);
+            if (r.width < 1 && r.height < 1) continue;
+            if (!(r.right <= vb.left - 8 || r.left >= vb.right + 8 || r.bottom <= vb.top - 8 || r.top >= vb.bottom + 8)) continue;
+            if (o.getElementsByTagName('*').length < 12) continue;
+            n.replaceChildren();
+            n.style.setProperty('min-width', r.width + 'px', 'important');
+            n.style.setProperty('min-height', r.height + 'px', 'important');
+            gone.add(n);
+        }
         return copy;
     };
     const FROZEN = ['display', 'box-sizing', 'width', 'height', 'min-width', 'min-height', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
@@ -9125,8 +9185,7 @@ async function mhtCarouselCollectInPage(opts) {
         // to the beginning
         let sig = origin;
         const seen = new Set([sig]);
-        for (let i = 0; i < opts.maxStates && timeLeft() > 0; i++) {
-            const s = await go('prev');
+        for (let i = 0; i < (c.proof && c.proof.swap ? Math.min(opts.maxStates, opts.swapStates || 12) : opts.maxStates) && timeLeft() > 0; i++) { const s = await go('prev');
             if (s === null || s === sig) break;
             sig = s;
             if (seen.has(s)) break;
@@ -9135,8 +9194,7 @@ async function mhtCarouselCollectInPage(opts) {
         // and through every state to the end
         const states = [capture(c, sig)];
         let loop = false;
-        while (states.length < opts.maxStates && timeLeft() > 0) {
-            const s = await go('next');
+        while (states.length < (c.proof && c.proof.swap ? Math.min(opts.maxStates, opts.swapStates || 12) : opts.maxStates) && timeLeft() > 0) { const s = await go('next');
             if (s === null) { c.why = 'next: no usable arrow after page ' + states.length; break; }
             if (s === states[states.length - 1].sig) { c.why = 'next: nothing changed after page ' + states.length; break; }
             if (s === states[0].sig) { loop = true; break; }
@@ -9607,7 +9665,7 @@ async function mhtCarouselCollect(tabId) {
             const r = await chrome.scripting.executeScript({
                 target: { tabId: tabId, allFrames: MHT_CAROUSEL_ALL_FRAMES },
                 func: mhtCarouselCollectInPage,
-                args: [{ max: MHT_CAROUSEL_MAX, maxStates: MHT_CAROUSEL_MAX_STATES, maxMs: MHT_CAROUSEL_MAX_MS, parallel: MHT_CAROUSEL_PARALLEL, auto: MHT_CAROUSEL_AUTO, autoFirst: MHT_CAROUSEL_AUTO_FIRST_MS, autoNext: MHT_CAROUSEL_AUTO_NEXT_MS, autoMax: MHT_CAROUSEL_AUTO_MAX_MS, autoPause: MHT_CAROUSEL_AUTO_HOVER_PAUSE}],
+                args: [{ max: MHT_CAROUSEL_MAX, maxStates: MHT_CAROUSEL_MAX_STATES, maxMs: MHT_CAROUSEL_MAX_MS, parallel: MHT_CAROUSEL_PARALLEL, auto: MHT_CAROUSEL_AUTO, autoFirst: MHT_CAROUSEL_AUTO_FIRST_MS, autoNext: MHT_CAROUSEL_AUTO_NEXT_MS, autoMax: MHT_CAROUSEL_AUTO_MAX_MS, autoPause: MHT_CAROUSEL_AUTO_HOVER_PAUSE, swap: MHT_CAROUSEL_SWAP, swapMax: MHT_CAROUSEL_SWAP_MAX, swapStates: MHT_CAROUSEL_SWAP_STATES}],
             });
             // The site goes on mounting rows while the first carousels are walked through (a feed with hundreds of posts): look again, until a
             // look finds nothing new (at least two looks are made)
